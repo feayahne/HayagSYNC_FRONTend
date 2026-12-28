@@ -1,8 +1,12 @@
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../../services/database_service.dart';
 import '../../models/report_model.dart';
 import '../../models/student_model.dart';
 import '../../services/ai_service.dart';
+import '../../services/certificate_ocr_service.dart';
+import '../../widgets/certificate_verification_dialog.dart';
 import '../staff/ai_summary_screen.dart';
 import '../../widgets/status_badge.dart';
 import 'package:file_picker/file_picker.dart';
@@ -259,78 +263,72 @@ class _ParentDashboardState extends State<ParentDashboard> {
                         
                         // Pick and verify a new certificate
                         try {
-                          final result = await FilePicker.platform.pickFiles(type: FileType.any);
-                          if (result != null && result.files.isNotEmpty) {
-                            final file = result.files.first;
-                            final name = file.name;
+                          final result = await FilePicker.platform.pickFiles(
+                            type: FileType.custom,
+                            allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'txt'],
+                            withData: true,
+                          );
+                          if (result == null || result.files.isEmpty) return;
 
-                            // Build simulated certificate content
-                            final parentName = parent.name;
-                            String extractedStudentName = '';
-                            String extractedSection = '';
+                          final file = result.files.first;
+                          Uint8List? bytes = file.bytes;
+                          if (bytes == null && !kIsWeb && file.path != null) {
+                            bytes = await File(file.path!).readAsBytes();
+                          }
+                          if (bytes == null || bytes.isEmpty) {
+                            throw Exception('Could not read the uploaded Certificate of Enrollment file.');
+                          }
 
-                            if (name.contains('10388171') ||
-                                name.toLowerCase().contains('coles') ||
-                                name.toLowerCase().contains('kyle') ||
-                                name.toLowerCase().contains('pring')) {
-                              extractedStudentName = 'Coles, Kyle Pring';
-                              extractedSection = 'GRADE 11 STEM-A';
-                            } else {
-                              String fileName = name;
-                              if (fileName.contains('.')) {
-                                fileName = fileName.substring(0, fileName.lastIndexOf('.'));
-                              }
-                              fileName = fileName.replaceAll('_', ' ');
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Reading Certificate of Enrollment...'),
+                              duration: Duration(seconds: 2),
+                            ),
+                          );
 
-                              if (fileName.contains(' - ')) {
-                                final parts = fileName.split(' - ');
-                                extractedStudentName = parts[0].trim();
-                                extractedSection = parts.sublist(1).join(' - ').trim();
-                              } else if (fileName.contains('-')) {
-                                final parts = fileName.split('-');
-                                extractedStudentName = parts[0].trim();
-                                extractedSection = parts.sublist(1).join('-').trim();
-                              } else {
-                                extractedStudentName = fileName.trim();
-                                extractedSection = 'GRADE 11 STEM-A';
-                              }
-                            }
+                          // Read directly from document content (never from filename)
+                          final extraction = await CertificateOcrService.extractText(
+                            bytes: bytes,
+                            extension: file.extension,
+                          );
 
-                            final isOutdated = name.toLowerCase().contains('outdated') || 
-                                               name.toLowerCase().contains('2024') || 
-                                               name.toLowerCase().contains('2025');
-                            final isInvalid = name.toLowerCase().contains('invalid') || 
-                                              name.toLowerCase().contains('not_enrolled');
+                          final ocrResult = await AIService().scanEnrollmentCertificate(
+                            documentText: extraction.text,
+                            ocrConfidence: extraction.confidence,
+                            extractionSource: extraction.source,
+                            extractionError: extraction.error,
+                          );
 
-                            final status = isInvalid ? 'NOT ENROLLED' : 'ENROLLED';
-                            final ay = isOutdated ? '2024-2025' : '2026-2027';
-
-                            final certMockText = 'STATUS: $status. STUDENT: $extractedStudentName. PARENT: ${parentName.toUpperCase()}. SECTION: $extractedSection. AY: $ay. FILE: $name';
-
-                            final ocrResult = await AIService().scanEnrollmentCertificate(name, certMockText);
-
-                            if (!ocrResult.success) {
-                              throw Exception(ocrResult.errorMessage ?? "Failed to read enrollment document.");
-                            }
-
-                            // Call addChild API
-                            await _db.addChild(
-                              certificateFilename: name,
-                              studentName: ocrResult.studentName!,
-                              sectionName: ocrResult.studentSection!,
-                              gradeLevel: ocrResult.studentGrade!,
-                              academicYear: ocrResult.academicYear!,
-                            );
-
-                            if (!mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text('Successfully linked child: ${ocrResult.studentName}')),
+                          if (!ocrResult.success && !ocrResult.needsVerification) {
+                            throw Exception(
+                              ocrResult.errorMessage ?? 'Failed to read enrollment document.',
                             );
                           }
+
+                          if (!mounted) return;
+                          final verified = await showCertificateVerificationDialog(
+                            this.context,
+                            ocrResult: ocrResult,
+                          );
+                          if (verified == null || !mounted) return;
+
+                          await _db.addChild(
+                            certificateFilename: file.name,
+                            studentName: verified.studentName,
+                            sectionName: verified.sectionName,
+                            gradeLevel: verified.gradeLevel,
+                            academicYear: verified.academicYear,
+                          );
+
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            SnackBar(content: Text('Successfully linked child: ${verified.studentName}')),
+                          );
                         } catch (e) {
                           if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('Failed to link child: $e')),
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            SnackBar(content: Text('Failed to link child: ${DatabaseService.formatError(e)}')),
                           );
                         }
                       },

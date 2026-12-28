@@ -227,16 +227,74 @@ class DatabaseService extends ChangeNotifier {
     }
   }
 
+  // --- ERROR & RETRY HELPERS ---
+
+  static String formatError(Object error) {
+    final raw = error.toString();
+    final lower = raw.toLowerCase();
+
+    if (lower.contains('failed to fetch') ||
+        lower.contains('clientexception') ||
+        lower.contains('socketexception') ||
+        lower.contains('network is unreachable') ||
+        lower.contains('connection refused') ||
+        lower.contains('connection reset') ||
+        lower.contains('xmlhttprequest error')) {
+      return 'Unable to reach the server right now. Please check your internet connection, make sure no browser extension or antivirus/firewall is blocking supabase.co, and try again.';
+    }
+
+    if (lower.contains('timeoutexception') || lower.contains('timed out')) {
+      return 'The request timed out while connecting to the server. Please check your internet connection and try again.';
+    }
+
+    if (error is PostgrestException) {
+      if (error.code == '23505') {
+        return 'An account with this email already exists.';
+      }
+      return error.message;
+    }
+
+    return raw.replaceFirst(RegExp(r'^Exception:\s*'), '');
+  }
+
+  static bool _isTransientNetworkError(Object error) {
+    final lower = error.toString().toLowerCase();
+    return lower.contains('failed to fetch') ||
+        lower.contains('clientexception') ||
+        lower.contains('socketexception') ||
+        lower.contains('connection reset') ||
+        lower.contains('xmlhttprequest error') ||
+        lower.contains('timed out');
+  }
+
+  Future<T> _runWithRetry<T>(Future<T> Function() action, {int maxAttempts = 3}) async {
+    Object? lastError;
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await action();
+      } catch (e) {
+        lastError = e;
+        if (!_isTransientNetworkError(e) || attempt == maxAttempts) {
+          rethrow;
+        }
+        await Future.delayed(Duration(milliseconds: 500 * attempt));
+      }
+    }
+    throw lastError!;
+  }
+
   // --- AUTH ENDPOINTS ---
 
   Future<UserModel> login(String email, String password) async {
     final cleanEmail = email.trim().toLowerCase();
-    
-    final res = await _supabase
+
+    final rows = await _runWithRetry(() => _supabase
         .from('users')
         .select('*, students(*)')
         .ilike('email', cleanEmail)
-        .maybeSingle();
+        .limit(1));
+
+    final res = rows.isNotEmpty ? Map<String, dynamic>.from(rows.first) : null;
 
     if (res == null) {
       logLoginAttempt(email: cleanEmail, success: false, failureReason: 'Account not found');
@@ -304,62 +362,76 @@ class DatabaseService extends ChangeNotifier {
     required String certificateFilename,
   }) async {
     final cleanEmail = email.trim().toLowerCase();
+    final cleanParentName = name.trim();
+    final cleanStudentName = studentName.trim();
+    final cleanSection = sectionName.trim();
+    final cleanGrade = gradeLevel.trim();
+    final cleanAY = academicYear.trim();
+    final hasStudent = cleanStudentName.isNotEmpty;
 
-    // Check if user already exists
-    final existingUser = await _supabase
+    // Check if user already exists (use limit(1) to avoid PGRST116 on duplicate rows)
+    final existingUsers = await _runWithRetry(() => _supabase
         .from('users')
         .select('id')
         .ilike('email', cleanEmail)
-        .maybeSingle();
+        .limit(1));
 
-    if (existingUser != null) {
-      throw Exception('An account with this email already exists.');
+    if (existingUsers.isNotEmpty) {
+      throw Exception('An account with this email ($cleanEmail) already exists. Please sign in instead.');
     }
 
-    // Check for duplicate student enrollment
-    final existingStudent = await _supabase
-        .from('students')
-        .select()
-        .ilike('name', studentName.trim())
-        .maybeSingle();
+    // Check for duplicate student enrollment only when a student was actually verified
+    if (hasStudent) {
+      final existingStudents = await _runWithRetry(() => _supabase
+          .from('students')
+          .select('id, name, section')
+          .ilike('name', cleanStudentName)
+          .limit(1));
 
-    if (existingStudent != null) {
-      await _supabase.from('duplicate_flags').insert({
-        'email': cleanEmail,
-        'name': name.trim(),
-        'student_name': studentName.trim(),
-        'reason': "Student '${studentName.trim()}' in '$sectionName' is already registered to another parent account.",
-        'status': 'Pending',
-      });
+      if (existingStudents.isNotEmpty) {
+        try {
+          await _supabase.from('duplicate_flags').insert({
+            'email': cleanEmail,
+            'name': cleanParentName,
+            'student_name': cleanStudentName,
+            'reason': "Student '$cleanStudentName' in '$cleanSection' is already registered to another parent account.",
+            'status': 'Pending',
+          });
+        } catch (e) {
+          debugPrint('Duplicate flag insert warning: $e');
+        }
+      }
     }
 
     // Insert user into Supabase
-    final userRes = await _supabase.from('users').insert({
-      'name': name.trim(),
+    final userRes = await _runWithRetry(() => _supabase.from('users').insert({
+      'name': cleanParentName,
       'email': cleanEmail,
       'password': password,
       'role': 'parent',
-      'student_name': studentName.trim(),
-      'student_grade': gradeLevel,
-      'student_section': sectionName,
-      'academic_year': academicYear,
-    }).select().single();
+      'student_name': hasStudent ? cleanStudentName : null,
+      'student_grade': hasStudent && cleanGrade.isNotEmpty ? cleanGrade : null,
+      'student_section': hasStudent && cleanSection.isNotEmpty ? cleanSection : null,
+      'academic_year': hasStudent && cleanAY.isNotEmpty ? cleanAY : null,
+    }).select().single());
 
-    // Insert student into Supabase
-    await _supabase.from('students').insert({
-      'parent_id': userRes['id'],
-      'name': studentName.trim(),
-      'grade': gradeLevel,
-      'section': sectionName,
-      'academic_year': academicYear,
-    });
+    // Insert student into Supabase only when a verified student name is provided
+    if (hasStudent) {
+      await _runWithRetry(() => _supabase.from('students').insert({
+        'parent_id': userRes['id'],
+        'name': cleanStudentName,
+        'grade': cleanGrade.isNotEmpty ? cleanGrade : 'Unassigned',
+        'section': cleanSection.isNotEmpty ? cleanSection : 'Unassigned',
+        'academic_year': cleanAY.isNotEmpty ? cleanAY : null,
+      }));
+    }
 
     // Reload with students relationship
-    final fullUser = await _supabase
+    final fullUser = await _runWithRetry(() => _supabase
         .from('users')
         .select('*, students(*)')
         .eq('id', userRes['id'])
-        .single();
+        .single());
 
     _token = 'supabase_auth_${fullUser['id']}';
     _currentUser = UserModel.fromJson(fullUser);
@@ -1590,19 +1662,27 @@ class DatabaseService extends ChangeNotifier {
   }) async {
     if (_currentUser == null) throw Exception('Not authenticated.');
 
-    await _supabase.from('students').insert({
-      'parent_id': int.parse(_currentUser!.id),
-      'name': studentName,
-      'grade': gradeLevel,
-      'section': sectionName,
-      'academic_year': academicYear,
-    });
+    final cleanStudentName = studentName.trim();
+    if (cleanStudentName.isEmpty) {
+      throw Exception('Student name is required and could not be verified from the document.');
+    }
+    final cleanGrade = gradeLevel.trim();
+    final cleanSection = sectionName.trim();
+    final cleanAY = academicYear.trim();
 
-    final uJson = await _supabase
+    await _runWithRetry(() => _supabase.from('students').insert({
+      'parent_id': int.parse(_currentUser!.id),
+      'name': cleanStudentName,
+      'grade': cleanGrade.isNotEmpty ? cleanGrade : 'Unassigned',
+      'section': cleanSection.isNotEmpty ? cleanSection : 'Unassigned',
+      'academic_year': cleanAY.isNotEmpty ? cleanAY : null,
+    }));
+
+    final uJson = await _runWithRetry(() => _supabase
         .from('users')
         .select('*, students(*)')
         .eq('id', int.parse(_currentUser!.id))
-        .single();
+        .single());
 
     _currentUser = UserModel.fromJson(uJson);
 

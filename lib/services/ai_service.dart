@@ -4,19 +4,33 @@ import '../models/meeting_model.dart';
 
 class OCRResult {
   final bool success;
+  final bool needsVerification;
   final String? errorMessage;
   final String? studentName;
   final String? studentSection;
   final String? studentGrade;
   final String? academicYear;
+  final String nameConfidence; // 'high', 'medium', 'low'
+  final bool enrollmentConfirmed;
+  final String rawText;
+  final double ocrConfidence;
+  final String extractionSource;
+  final List<String> warnings;
 
   OCRResult({
     required this.success,
+    this.needsVerification = false,
     this.errorMessage,
     this.studentName,
     this.studentSection,
     this.studentGrade,
     this.academicYear,
+    this.nameConfidence = 'low',
+    this.enrollmentConfirmed = false,
+    this.rawText = '',
+    this.ocrConfidence = 0,
+    this.extractionSource = 'document',
+    this.warnings = const [],
   });
 }
 
@@ -55,59 +69,418 @@ class AIService {
   AIService._internal();
 
   /// OCR-Assisted Student Enrollment Verification
-  /// Principle: OCR extracts information; institutional registry determines validity.
-  Future<OCRResult> scanEnrollmentCertificate(String fileName, String? fileContentMock) async {
-    final textToScan = fileContentMock ?? fileName;
-    final textToScanUpper = textToScan.toUpperCase();
+  /// Strictly parses text extracted directly from the Certificate of Enrollment document.
+  /// NEVER uses or derives student details from the uploaded file name.
+  /// If the student's name (or other fields) cannot be clearly identified, flags
+  /// [needsVerification] = true instead of guessing.
+  Future<OCRResult> scanEnrollmentCertificate({
+    required String documentText,
+    double ocrConfidence = 0,
+    String extractionSource = 'document',
+    String? extractionError,
+  }) async {
+    final raw = documentText.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
+    final warnings = <String>[];
 
-    // 1. Check for "ENROLLED"
-    if (!textToScanUpper.contains("ENROLLED")) {
+    if (raw.isEmpty) {
+      warnings.add(
+        extractionError ??
+            'No readable text could be extracted from the Certificate of Enrollment. Please verify and enter the exact student details shown on the document.',
+      );
       return OCRResult(
         success: false,
-        errorMessage: "Verification Notice: Document missing 'ENROLLED' keyword. Staff review recommended.",
+        needsVerification: true,
+        errorMessage: warnings.first,
+        studentName: '',
+        studentSection: '',
+        studentGrade: '',
+        academicYear: '',
+        nameConfidence: 'low',
+        enrollmentConfirmed: false,
+        rawText: '',
+        ocrConfidence: ocrConfidence,
+        extractionSource: extractionSource,
+        warnings: warnings,
       );
     }
 
-    // 2. Check for Academic Year 2026 or 2026-2027
-    bool hasCurrentYear = textToScanUpper.contains("2026") || textToScanUpper.contains("26");
-    if (!hasCurrentYear) {
+    final normalizedLines = raw
+        .split('\n')
+        .map((line) => line.replaceAll(RegExp(r'\s+'), ' ').trim())
+        .where((line) => line.isNotEmpty)
+        .toList();
+    final flattened = normalizedLines.join('\n');
+    final upper = flattened.toUpperCase();
+
+    // 1. Check enrollment status from document contents
+    final hasExplicitNotEnrolled = RegExp(r'\bNOT\s+ENROLLED\b', caseSensitive: false).hasMatch(flattened);
+    final hasEnrolledStatus = !hasExplicitNotEnrolled &&
+        RegExp(
+          r'\b(?:OFFICIALLY\s+ENROLLED|CURRENTLY\s+ENROLLED|DULY\s+ENROLLED|PRESENTLY\s+ENROLLED|ENROLLED|BONA\s*FIDE\s+STUDENT|REGISTERED\s+STUDENT)\b',
+          caseSensitive: false,
+        ).hasMatch(flattened);
+
+    if (hasExplicitNotEnrolled) {
       return OCRResult(
         success: false,
-        errorMessage: "Academic Year Notice: Document appears to be from previous Academic Year. Active year: 2026-2027.",
+        needsVerification: false,
+        errorMessage:
+            "Verification Failed: The Certificate of Enrollment states 'NOT ENROLLED'. Please upload a valid current enrollment certificate.",
+        rawText: flattened,
+        ocrConfidence: ocrConfidence,
+        extractionSource: extractionSource,
+        warnings: const ["Document states 'NOT ENROLLED'."],
       );
     }
 
-    // 3. Extract Student Details
-    String extractedName = "Juan Dela Cruz Jr.";
-    String extractedSection = "Grade 11 STEM A";
-    String extractedGrade = "Grade 11";
-    String extractedAY = "2026-2027";
-
-    final nameRegex = RegExp(r'(?:STUDENT|STUDENT NAME)(?:\s*:\s*|\s+)([^.\n]+)', caseSensitive: false);
-    final sectionRegex = RegExp(r'(?:SECTION)(?:\s*:\s*|\s+)([^.\n]+)', caseSensitive: false);
-    final ayRegex = RegExp(r'(?:AY|ACADEMIC YEAR)(?:\s*:\s*|\s+)([^.\n]+)', caseSensitive: false);
-
-    final nameMatch = nameRegex.firstMatch(textToScan);
-    if (nameMatch != null) extractedName = nameMatch.group(1)!.trim();
-
-    final sectionMatch = sectionRegex.firstMatch(textToScan);
-    if (sectionMatch != null) {
-      extractedSection = sectionMatch.group(1)!.trim();
-      final gradeRegex = RegExp(r'(GRADE\s*\d+)', caseSensitive: false);
-      final gradeMatch = gradeRegex.firstMatch(extractedSection);
-      extractedGrade = gradeMatch != null ? gradeMatch.group(1)!.trim() : "Grade 11";
+    if (!hasEnrolledStatus) {
+      warnings.add(
+        "The document text does not clearly show an 'ENROLLED' status. Please verify that this is a valid Certificate of Enrollment.",
+      );
     }
 
-    final ayMatch = ayRegex.firstMatch(textToScan);
-    if (ayMatch != null) extractedAY = ayMatch.group(1)!.trim().toUpperCase();
+    // 2. Extract Academic Year / School Year from document text
+    String extractedAY = '';
+    final ayLabeledRegex = RegExp(
+      r'(?:A\.?\s*Y\.?|S\.?\s*Y\.?|ACADEMIC\s+YEAR|SCHOOL\s+YEAR)\s*[:\-–]?\s*(20\d{2})\s*[-–—/]\s*(20\d{2})',
+      caseSensitive: false,
+    );
+    final ayStandaloneRegex = RegExp(r'\b(20\d{2})\s*[-–—]\s*(20\d{2})\b');
+    final ayLabeledMatch = ayLabeledRegex.firstMatch(flattened);
+    final ayStandaloneMatch = ayLabeledMatch ?? ayStandaloneRegex.firstMatch(flattened);
+
+    if (ayStandaloneMatch != null) {
+      extractedAY = '${ayStandaloneMatch.group(1)}-${ayStandaloneMatch.group(2)}';
+      if (!extractedAY.contains('2026')) {
+        warnings.add(
+          'Academic Year read from document is $extractedAY (active school year is 2026-2027). Please verify.',
+        );
+      }
+    } else if (upper.contains('2026')) {
+      extractedAY = '2026-2027';
+      warnings.add('Full academic year range was not clearly detected; please verify the Academic Year.');
+    } else {
+      warnings.add('Academic Year could not be clearly identified from the document. Please verify.');
+    }
+
+    // 3. Extract Student Name strictly from document text (NEVER guess or default)
+    String extractedName = '';
+    String nameConfidence = 'low';
+
+    final labeledNameMatch = _extractLabeledStudentName(normalizedLines);
+    final narrativeNameMatch = _extractNarrativeStudentName(flattened);
+
+    if (labeledNameMatch != null && _isPlausiblePersonName(labeledNameMatch)) {
+      extractedName = _normalizeStudentName(labeledNameMatch);
+      nameConfidence = ocrConfidence >= 65 ? 'high' : 'medium';
+    } else if (narrativeNameMatch != null && _isPlausiblePersonName(narrativeNameMatch)) {
+      extractedName = _normalizeStudentName(narrativeNameMatch);
+      nameConfidence = ocrConfidence >= 65 ? 'high' : 'medium';
+    } else {
+      warnings.add(
+        "The student's name could not be clearly identified from the Certificate of Enrollment. Please verify and enter the exact name shown on the document.",
+      );
+    }
+
+    if (extractedName.isNotEmpty && nameConfidence != 'high') {
+      warnings.add(
+        'Scan clarity was low (${ocrConfidence.toStringAsFixed(0)}%). Please double-check the extracted student name against the certificate.',
+      );
+    }
+
+    // 4. Extract Grade Level & Section strictly from document text
+    String extractedGrade = '';
+    String extractedSection = '';
+
+    final gradeSectionRegex = RegExp(
+      r'\b(GRADE\s*(?:7|8|9|10|11|12))\s*(?:[-–—:/]\s*|\s+)([A-Za-z][A-Za-z0-9\-\s]{1,28})',
+      caseSensitive: false,
+    );
+    final sectionLabelRegex = RegExp(
+      r'(?:YEAR\s*(?:&|AND)\s*SECTION|GRADE\s*(?:&|AND)\s*SECTION|STRAND\s*/?\s*SECTION|SECTION)\s*[:\-–]\s*([^\n.;]+)',
+      caseSensitive: false,
+    );
+    final gradeLabelRegex = RegExp(
+      r'(?:GRADE\s*LEVEL|GRADE)\s*[:\-–]?\s*(7|8|9|10|11|12)\b',
+      caseSensitive: false,
+    );
+
+    final secLabelMatch = sectionLabelRegex.firstMatch(flattened);
+    if (secLabelMatch != null) {
+      final rawSec = _cleanExtractedField(secLabelMatch.group(1)!);
+      final gMatch = RegExp(r'\bGRADE\s*(7|8|9|10|11|12)\b', caseSensitive: false).firstMatch(rawSec);
+      if (gMatch != null) {
+        extractedGrade = 'Grade ${gMatch.group(1)}';
+        extractedSection = rawSec;
+      } else {
+        extractedSection = rawSec;
+      }
+    }
+
+    if (extractedGrade.isEmpty) {
+      final gMatch = gradeLabelRegex.firstMatch(flattened);
+      if (gMatch != null) {
+        extractedGrade = 'Grade ${gMatch.group(1)}';
+      }
+    }
+
+    if (extractedSection.isEmpty) {
+      final gsMatch = gradeSectionRegex.firstMatch(flattened);
+      if (gsMatch != null) {
+        final candidate = _cleanExtractedField(gsMatch.group(0)!);
+        if (!_looksLikeNonSectionPhrase(candidate)) {
+          extractedSection = candidate;
+          if (extractedGrade.isEmpty) {
+            final numMatch = RegExp(r'(7|8|9|10|11|12)').firstMatch(gsMatch.group(1)!);
+            if (numMatch != null) extractedGrade = 'Grade ${numMatch.group(1)}';
+          }
+        }
+      }
+    }
+
+    if (extractedGrade.isEmpty) {
+      warnings.add('Grade level could not be clearly identified from the document. Please verify.');
+    }
+    if (extractedSection.isEmpty) {
+      warnings.add('Section could not be clearly identified from the document. Please verify.');
+    }
+
+    final needsVerification =
+        extractedName.isEmpty ||
+        nameConfidence != 'high' ||
+        extractedGrade.isEmpty ||
+        extractedSection.isEmpty ||
+        extractedAY.isEmpty ||
+        !hasEnrolledStatus ||
+        (extractedAY.isNotEmpty && !extractedAY.contains('2026'));
 
     return OCRResult(
-      success: true,
+      success: extractedName.isNotEmpty && hasEnrolledStatus && !needsVerification,
+      needsVerification: needsVerification,
+      errorMessage: extractedName.isEmpty
+          ? "Could not clearly read the student's name from the Certificate of Enrollment. Please verify manually."
+          : null,
       studentName: extractedName,
       studentSection: extractedSection,
       studentGrade: extractedGrade,
       academicYear: extractedAY,
+      nameConfidence: nameConfidence,
+      enrollmentConfirmed: hasEnrolledStatus,
+      rawText: flattened,
+      ocrConfidence: ocrConfidence,
+      extractionSource: extractionSource,
+      warnings: warnings,
     );
+  }
+
+  String? _extractLabeledStudentName(List<String> lines) {
+    final labelRegex = RegExp(
+      r'^(?:NAME\s+OF\s+(?:THE\s+)?(?:STUDENT|LEARNER|PUPIL|CHILD)|STUDENT\x27?S?\s*(?:FULL\s*)?NAME|LEARNER\x27?S?\s*(?:FULL\s*)?NAME|FULL\s*NAME|STUDENT|LEARNER|NAME)\s*[:\-–]?\s*(.*)$',
+      caseSensitive: false,
+    );
+
+    for (int i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      final m = labelRegex.firstMatch(line);
+      if (m == null) continue;
+
+      String candidate = (m.group(1) ?? '').trim();
+      // If label was alone on its line, inspect the next non-empty line
+      if (candidate.isEmpty && i + 1 < lines.length) {
+        candidate = lines[i + 1].trim();
+      }
+      // Trim trailing sibling labels on the same line
+      candidate = _stripTrailingLabels(candidate);
+      candidate = candidate.replaceAll(RegExp(r'^[:\-–.\s]+|[\s,;:\-–._]+$'), '').trim();
+      // Skip if the label matched something like "NAME OF SCHOOL"
+      if (RegExp(r'^(?:OF\s+SCHOOL|SCHOOL|PRINCIPAL|ADVISER|TEACHER|REGISTRAR|PARENT|GUARDIAN)\b',
+              caseSensitive: false)
+          .hasMatch(candidate)) {
+        continue;
+      }
+      if (candidate.isNotEmpty && _isPlausiblePersonName(candidate)) {
+        return candidate;
+      }
+    }
+
+    // Inline labeled pattern within flattened text (e.g. "STATUS: ENROLLED. STUDENT: Maria Santos. SECTION: ...")
+    final joined = lines.join('\n');
+    final inlineRegex = RegExp(
+      r'(?:NAME\s+OF\s+(?:THE\s+)?(?:STUDENT|LEARNER)|STUDENT\x27?S?\s*NAME|LEARNER\x27?S?\s*NAME|STUDENT|LEARNER)\s*[:\-–]\s*([^\n]+)',
+      caseSensitive: false,
+    );
+    for (final m in inlineRegex.allMatches(joined)) {
+      var candidate = _stripTrailingLabels((m.group(1) ?? '').trim());
+      candidate = candidate.replaceAll(RegExp(r'^[:\-–.\s]+|[\s,;:\-–._]+$'), '').trim();
+      if (candidate.isNotEmpty && _isPlausiblePersonName(candidate)) {
+        return candidate;
+      }
+    }
+
+    return null;
+  }
+
+  String? _extractNarrativeStudentName(String text) {
+    // Common DepEd / school certificate phrasing:
+    // "This is to certify that [Mr./Ms.] JUAN DELA CRUZ, with LRN ... is officially enrolled..."
+    final collapsed = text.replaceAll('\n', ' ').replaceAll(RegExp(r'\s+'), ' ');
+    final patterns = [
+      RegExp(
+        r'(?:this\s+is\s+to\s+)?certif(?:y|ies)\s+that\s+(?:mr\.?|ms\.?|mrs\.?|miss|master)?\s*([A-Za-zñÑ][A-Za-zñÑ.,\x27\-\s]{3,65}?)\s*(?:,\s*(?:with\s+lrn|lrn\b|a\s+(?:bona\s*fide|bonafide|grade|senior|junior|registered|duly|regular)|born\b|currently\b|residing\b|son\b|daughter\b|male\b|female\b|aged\b|\d+)|\s+(?:with\s+lrn\b|lrn\b|is\s+(?:a|an|currently|officially|duly|presently|hereby|enrolled)|has\s+been\s+enrolled|was\s+enrolled|enrolled\b))',
+        caseSensitive: false,
+      ),
+      RegExp(
+        r'student\s+named\s+(?:mr\.?|ms\.?|miss)?\s*([A-Za-zñÑ][A-Za-zñÑ.,\x27\-\s]{3,65}?)\s*(?:,|\s+is\b|\s+of\b|\s+in\b|\.)',
+        caseSensitive: false,
+      ),
+    ];
+
+    for (final p in patterns) {
+      final m = p.firstMatch(collapsed);
+      if (m != null) {
+        var candidate = _stripTrailingLabels((m.group(1) ?? '').trim());
+        candidate = candidate.replaceAll(RegExp(r'[\s,;:\-–._]+$'), '').trim();
+        if (_isPlausiblePersonName(candidate)) {
+          return candidate;
+        }
+      }
+    }
+    return null;
+  }
+
+  String _stripTrailingLabels(String input) {
+    final stopRegex = RegExp(
+      r'(?:\s{2,}|\.\s+|\s+(?=(?:LRN|GRADE|SECTION|STRAND|TRACK|SCHOOL|S\.?\s*Y\.?|A\.?\s*Y\.?|ACADEMIC\s+YEAR|YEAR|AGE|SEX|GENDER|BIRTH|DOB|ADDRESS|PARENT|GUARDIAN|STATUS|DATE|FILE|ADVISER|PRINCIPAL|REGISTRAR)\b[:\s\-]))',
+      caseSensitive: false,
+    );
+    final idx = input.indexOf(stopRegex);
+    var out = idx > 0 ? input.substring(0, idx) : input;
+    // Also cut off after a trailing comma-less keyword if joined with pipe/semicolon
+    out = out.split(RegExp(r'[|;]')).first;
+    return out.trim();
+  }
+
+  String _cleanExtractedField(String input) {
+    var out = _stripTrailingLabels(input);
+    out = out.replaceAll(RegExp(r'^[:\-–.\s]+|[\s,;:\-–._]+$'), '').trim();
+    return out;
+  }
+
+  bool _looksLikeNonSectionPhrase(String candidate) {
+    final lower = candidate.toLowerCase();
+    return lower.contains('student is') ||
+        lower.contains('school year') ||
+        lower.contains('academic year') ||
+        lower.contains('this certificate') ||
+        lower.contains('was issued');
+  }
+
+  bool _isPlausiblePersonName(String raw) {
+    final cleaned = raw.trim();
+    if (cleaned.length < 4 || cleaned.length > 70) return false;
+    // Reject strings containing digits or obvious non-name characters
+    if (RegExp(r'[0-9@#\$%\^&\*\(\)_=\+\[\]\{\}<>/\\]').hasMatch(cleaned)) return false;
+
+    final words = cleaned
+        .replaceAll(',', ' ')
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .toList();
+    if (words.length < 2 || words.length > 6) return false;
+
+    const bannedTokens = {
+      'certificate',
+      'certification',
+      'enrollment',
+      'enrolment',
+      'enrolled',
+      'department',
+      'education',
+      'deped',
+      'republic',
+      'philippines',
+      'office',
+      'school',
+      'high',
+      'junior',
+      'senior',
+      'elementary',
+      'student',
+      'learner',
+      'pupil',
+      'official',
+      'registrar',
+      'principal',
+      'adviser',
+      'teacher',
+      'grade',
+      'section',
+      'academic',
+      'year',
+      'status',
+      'verified',
+      'document',
+      'unknown',
+      'none',
+      'sample',
+      'parent',
+      'guardian',
+      'hereby',
+      'certify',
+      'certifies',
+      'bona',
+      'fide',
+      'bonafide',
+      'issued',
+      'upon',
+      'request',
+      'signature',
+      'address',
+      'date',
+      'birth',
+    };
+
+    int meaningfulAlphaWords = 0;
+    for (final w in words) {
+      final bare = w.replaceAll(RegExp(r"[^A-Za-zñÑ'\-]"), '').toLowerCase();
+      if (bare.isEmpty) continue;
+      if (bannedTokens.contains(bare)) return false;
+      if (bare.length >= 2) meaningfulAlphaWords++;
+    }
+    return meaningfulAlphaWords >= 2;
+  }
+
+  String _normalizeStudentName(String raw) {
+    final cleaned = raw.replaceAll(RegExp(r'\s+'), ' ').replaceAll(RegExp(r'\s*,\s*'), ', ').trim();
+    // Preserve intentional mixed case (e.g. McDonald, DeLaCruz), normalize ALL CAPS or all lowercase
+    final letters = cleaned.replaceAll(RegExp(r'[^A-Za-zñÑ]'), '');
+    final isAllUpper = letters.isNotEmpty && letters == letters.toUpperCase();
+    final isAllLower = letters.isNotEmpty && letters == letters.toLowerCase();
+    if (!isAllUpper && !isAllLower) return cleaned;
+
+    const suffixes = {'jr', 'jr.', 'sr', 'sr.', 'ii', 'iii', 'iv', 'v'};
+    return cleaned.split(' ').map((word) {
+      final lower = word.toLowerCase();
+      if (suffixes.contains(lower)) {
+        if (lower == 'ii' || lower == 'iii' || lower == 'iv' || lower == 'v') {
+          return lower.toUpperCase();
+        }
+        return '${lower[0].toUpperCase()}${lower.substring(1)}';
+      }
+      if (word.endsWith(',')) {
+        final core = word.substring(0, word.length - 1);
+        return '${_titleCaseToken(core)},';
+      }
+      return _titleCaseToken(word);
+    }).join(' ');
+  }
+
+  String _titleCaseToken(String token) {
+    if (token.isEmpty) return token;
+    return token.split('-').map((part) {
+      if (part.isEmpty) return part;
+      return '${part[0].toUpperCase()}${part.substring(1).toLowerCase()}';
+    }).join('-');
   }
 
   /// AI Evidence Authenticity Screening (Screening Signal Only)

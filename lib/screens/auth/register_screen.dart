@@ -1,8 +1,12 @@
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../../models/user_model.dart';
 import 'package:file_picker/file_picker.dart';
 import '../../services/database_service.dart';
 import '../../services/ai_service.dart';
+import '../../services/certificate_ocr_service.dart';
+import '../../widgets/certificate_verification_dialog.dart';
 import '../parent/parent_dashboard.dart';
 import 'terms_screen.dart';
 
@@ -21,8 +25,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
   final List<Map<String, String>> _verifiedChildren = [];
   bool _isLoading = false;
+  String _loadingLabel = 'Please wait...';
   String? _errorMessage;
-  String? _successMessage;
   bool _agreeToTerms = false;
 
   final _db = DatabaseService();
@@ -40,87 +44,96 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
   Future<void> _pickCertificateFromDevice() async {
     try {
-      final result = await FilePicker.platform.pickFiles(type: FileType.any);
-      if (result != null && result.files.isNotEmpty) {
-        final file = result.files.first;
-        final name = file.name;
-        
-        setState(() {
-          _isLoading = true;
-          _errorMessage = null;
-        });
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'txt'],
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
 
-        // Run OCR verification immediately
-        final parentName = _parentNameController.text.trim().isEmpty ? 'PARENT' : _parentNameController.text.trim();
-        String extractedStudentName = '';
-        String extractedSection = '';
-
-        if (name.contains('10388171') ||
-            name.toLowerCase().contains('coles') ||
-            name.toLowerCase().contains('kyle') ||
-            name.toLowerCase().contains('pring')) {
-          extractedStudentName = 'Coles, Kyle Pring';
-          extractedSection = 'GRADE 11 STEM-A';
-        } else {
-          String fileName = name;
-          if (fileName.contains('.')) {
-            fileName = fileName.substring(0, fileName.lastIndexOf('.'));
-          }
-          fileName = fileName.replaceAll('_', ' ');
-
-          if (fileName.contains(' - ')) {
-            final parts = fileName.split(' - ');
-            extractedStudentName = parts[0].trim();
-            extractedSection = parts.sublist(1).join(' - ').trim();
-          } else if (fileName.contains('-')) {
-            final parts = fileName.split('-');
-            extractedStudentName = parts[0].trim();
-            extractedSection = parts.sublist(1).join('-').trim();
-          } else {
-            extractedStudentName = fileName.trim();
-            extractedSection = 'GRADE 11 STEM-A';
-          }
-        }
-
-        final isOutdated = name.toLowerCase().contains('outdated') || 
-                           name.toLowerCase().contains('2024') || 
-                           name.toLowerCase().contains('2025');
-        final isInvalid = name.toLowerCase().contains('invalid') || 
-                          name.toLowerCase().contains('not_enrolled');
-        
-        final status = isInvalid ? 'NOT ENROLLED' : 'ENROLLED';
-        final ay = isOutdated ? '2024-2025' : '2026-2027';
-        
-        final certMockText = 'STATUS: $status. STUDENT: $extractedStudentName. PARENT: ${parentName.toUpperCase()}. SECTION: $extractedSection. AY: $ay. FILE: $name';
-
-        final ocrResult = await _ai.scanEnrollmentCertificate(name, certMockText);
-
-        if (!ocrResult.success) {
-          throw Exception(ocrResult.errorMessage ?? "Failed to verify enrollment document.");
-        }
-
-        // Add to verified children list
-        setState(() {
-          _verifiedChildren.add({
-            'studentName': ocrResult.studentName!,
-            'sectionName': ocrResult.studentSection!,
-            'gradeLevel': ocrResult.studentGrade!,
-            'academicYear': ocrResult.academicYear!,
-            'certificateFilename': name,
-            'certificateContentMock': certMockText,
-          });
-          _isLoading = false;
-        });
-
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Verified child: ${ocrResult.studentName} (${ocrResult.studentSection})')),
-        );
+      final file = result.files.first;
+      Uint8List? bytes = file.bytes;
+      if (bytes == null && !kIsWeb && file.path != null) {
+        bytes = await File(file.path!).readAsBytes();
       }
-    } catch (e) {
+      if (bytes == null || bytes.isEmpty) {
+        throw Exception('Could not read the uploaded Certificate of Enrollment file.');
+      }
+
+      setState(() {
+        _isLoading = true;
+        _loadingLabel = 'Reading Certificate of Enrollment...';
+        _errorMessage = null;
+      });
+
+      // Extract text directly from the document contents (NEVER from the filename)
+      final extraction = await CertificateOcrService.extractText(
+        bytes: bytes,
+        extension: file.extension,
+      );
+
+      final ocrResult = await _ai.scanEnrollmentCertificate(
+        documentText: extraction.text,
+        ocrConfidence: extraction.confidence,
+        extractionSource: extraction.source,
+        extractionError: extraction.error,
+      );
+
       setState(() {
         _isLoading = false;
-        _errorMessage = e.toString().replaceAll('Exception: ', '');
+      });
+
+      // Explicitly rejected if document states NOT ENROLLED
+      if (!ocrResult.success && !ocrResult.needsVerification) {
+        throw Exception(
+          ocrResult.errorMessage ?? 'Failed to verify Certificate of Enrollment.',
+        );
+      }
+
+      if (!mounted) return;
+
+      // Always verify extracted details; requires explicit confirmation/entry if unclear
+      final verified = await showCertificateVerificationDialog(
+        context,
+        ocrResult: ocrResult,
+      );
+
+      if (verified == null || !mounted) return;
+
+      // Prevent duplicate entry within this registration session
+      final alreadyAdded = _verifiedChildren.any(
+        (c) => (c['studentName'] ?? '').trim().toLowerCase() == verified.studentName.toLowerCase(),
+      );
+      if (alreadyAdded) {
+        setState(() {
+          _errorMessage = '${verified.studentName} is already added to your registration list.';
+        });
+        return;
+      }
+
+      setState(() {
+        _verifiedChildren.add({
+          'studentName': verified.studentName,
+          'sectionName': verified.sectionName,
+          'gradeLevel': verified.gradeLevel,
+          'academicYear': verified.academicYear,
+          'certificateFilename': file.name,
+        });
+        _errorMessage = null;
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Verified child: ${verified.studentName} (${verified.gradeLevel} - ${verified.sectionName})',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = DatabaseService.formatError(e);
       });
     }
   }
@@ -130,8 +143,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
     setState(() {
       _isLoading = true;
+      _loadingLabel = 'Creating Parent Account...';
       _errorMessage = null;
-      _successMessage = null;
     });
 
     try {
@@ -177,15 +190,17 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
       if (!mounted) return;
       _showVerificationSuccessDialog(newParent);
-
     } catch (e) {
+      if (!mounted) return;
       setState(() {
-        _errorMessage = e.toString().replaceAll('Exception: ', '');
+        _errorMessage = DatabaseService.formatError(e);
       });
     } finally {
-      setState(() {
-        _isLoading = false;
-      });
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
     }
   }
 
@@ -210,15 +225,29 @@ class _RegisterScreenState extends State<RegisterScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'The OCR scanner successfully validated the Enrollment Certificate. Extracted Details:',
-                style: TextStyle(color: Colors.white70, fontSize: 13),
+              Text(
+                user.studentName != null && user.studentName!.trim().isNotEmpty
+                    ? 'Your parent account has been created and your student enrollment details have been verified:'
+                    : 'Your parent account has been created. You can link your child\'s Certificate of Enrollment anytime from your dashboard settings.',
+                style: const TextStyle(color: Colors.white70, fontSize: 13),
               ),
-              const SizedBox(height: 16),
-              _buildExtractedField('Student Name', user.studentName ?? ''),
-              _buildExtractedField('Section/Grade', user.studentSection ?? ''),
-              _buildExtractedField('Academic Year', user.academicYear ?? ''),
-              _buildExtractedField('Status', 'ENROLLED', isStatus: true),
+              if (user.students != null && user.students!.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                ...user.students!.map(
+                  (s) => Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _buildExtractedField('Student Name', s.name),
+                        _buildExtractedField('Grade / Section', '${s.grade} - ${s.section}'),
+                        _buildExtractedField('Academic Year', s.academicYear),
+                        _buildExtractedField('Status', 'ENROLLED', isStatus: true),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
           actions: [
@@ -478,7 +507,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                           const SizedBox(height: 12),
 
                           ElevatedButton.icon(
-                            onPressed: _pickCertificateFromDevice,
+                            onPressed: _isLoading ? null : _pickCertificateFromDevice,
                             style: ElevatedButton.styleFrom(
                               backgroundColor: Colors.white,
                               foregroundColor: const Color(0xFF475569),
@@ -551,16 +580,16 @@ class _RegisterScreenState extends State<RegisterScreen> {
                               ),
                             ),
                             child: _isLoading
-                                ? const Row(
+                                ? Row(
                                     mainAxisAlignment: MainAxisAlignment.center,
                                     children: [
-                                      SizedBox(
+                                      const SizedBox(
                                         height: 20,
                                         width: 20,
                                         child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
                                       ),
-                                      SizedBox(width: 12),
-                                      Text('AI OCR Scanning Certificate...'),
+                                      const SizedBox(width: 12),
+                                      Text(_loadingLabel),
                                     ],
                                   )
                                 : const Text(
