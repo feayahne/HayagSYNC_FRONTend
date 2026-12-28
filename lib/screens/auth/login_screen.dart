@@ -46,7 +46,7 @@ class _LoginScreenState extends State<LoginScreen> {
       _navigateToDashboard(user);
     } catch (e) {
       setState(() {
-        _errorMessage = e.toString().replaceAll('Exception: ', '');
+        _errorMessage = DatabaseService.formatError(e);
       });
     } finally {
       setState(() {

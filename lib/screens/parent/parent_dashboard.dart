@@ -1,8 +1,12 @@
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../../services/database_service.dart';
 import '../../models/report_model.dart';
 import '../../models/student_model.dart';
 import '../../services/ai_service.dart';
+import '../../services/certificate_ocr_service.dart';
+import '../../widgets/certificate_verification_dialog.dart';
 import '../staff/ai_summary_screen.dart';
 import '../../widgets/status_badge.dart';
 import 'package:file_picker/file_picker.dart';
@@ -259,6 +263,44 @@ class _ParentDashboardState extends State<ParentDashboard> {
                         
                         // Pick and verify a new certificate
                         try {
+ login
+                          final result = await FilePicker.platform.pickFiles(
+                            type: FileType.custom,
+                            allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'txt'],
+                            withData: true,
+                          );
+                          if (result == null || result.files.isEmpty) return;
+
+                          final file = result.files.first;
+                          Uint8List? bytes = file.bytes;
+                          if (bytes == null && !kIsWeb && file.path != null) {
+                            bytes = await File(file.path!).readAsBytes();
+                          }
+                          if (bytes == null || bytes.isEmpty) {
+                            throw Exception('Could not read the uploaded Certificate of Enrollment file.');
+                          }
+
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Reading Certificate of Enrollment...'),
+                              duration: Duration(seconds: 2),
+                            ),
+                          );
+
+                          // Read directly from document content (never from filename)
+                          final extraction = await CertificateOcrService.extractText(
+                            bytes: bytes,
+                            extension: file.extension,
+                          );
+
+                          final ocrResult = await AIService().scanEnrollmentCertificate(
+                            documentText: extraction.text,
+                            ocrConfidence: extraction.confidence,
+                            extractionSource: extraction.source,
+                            extractionError: extraction.error,
+                          );
+
                           final result = await FilePicker.platform.pickFiles(type: FileType.any, withData: true);
                           if (result != null && result.files.isNotEmpty) {
                             final file = result.files.first;
@@ -321,16 +363,37 @@ class _ParentDashboardState extends State<ParentDashboard> {
                               gradeLevel: ocrResult.studentGrade!,
                               academicYear: ocrResult.academicYear!,
                             );
+ main
 
-                            if (!mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text('Successfully linked child: ${ocrResult.studentName}')),
+                          if (!ocrResult.success && !ocrResult.needsVerification) {
+                            throw Exception(
+                              ocrResult.errorMessage ?? 'Failed to read enrollment document.',
                             );
                           }
+
+                          if (!mounted) return;
+                          final verified = await showCertificateVerificationDialog(
+                            this.context,
+                            ocrResult: ocrResult,
+                          );
+                          if (verified == null || !mounted) return;
+
+                          await _db.addChild(
+                            certificateFilename: file.name,
+                            studentName: verified.studentName,
+                            sectionName: verified.sectionName,
+                            gradeLevel: verified.gradeLevel,
+                            academicYear: verified.academicYear,
+                          );
+
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            SnackBar(content: Text('Successfully linked child: ${verified.studentName}')),
+                          );
                         } catch (e) {
                           if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('Failed to link child: $e')),
+                          ScaffoldMessenger.of(this.context).showSnackBar(
+                            SnackBar(content: Text('Failed to link child: ${DatabaseService.formatError(e)}')),
                           );
                         }
                       },
