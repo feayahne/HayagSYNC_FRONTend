@@ -44,6 +44,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
   Future<void> _pickCertificateFromDevice() async {
     try {
+ login
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'txt'],
@@ -59,6 +60,17 @@ class _RegisterScreenState extends State<RegisterScreen> {
       if (bytes == null || bytes.isEmpty) {
         throw Exception('Could not read the uploaded Certificate of Enrollment file.');
       }
+
+      final result = await FilePicker.platform.pickFiles(type: FileType.any, withData: true);
+      if (result != null && result.files.isNotEmpty) {
+        final file = result.files.first;
+        final name = file.name;
+        
+        setState(() {
+          _isLoading = true;
+          _errorMessage = null;
+        });
+main
 
       setState(() {
         _isLoading = true;

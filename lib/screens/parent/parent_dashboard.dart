@@ -263,6 +263,7 @@ class _ParentDashboardState extends State<ParentDashboard> {
                         
                         // Pick and verify a new certificate
                         try {
+ login
                           final result = await FilePicker.platform.pickFiles(
                             type: FileType.custom,
                             allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'txt'],
@@ -299,6 +300,70 @@ class _ParentDashboardState extends State<ParentDashboard> {
                             extractionSource: extraction.source,
                             extractionError: extraction.error,
                           );
+
+                          final result = await FilePicker.platform.pickFiles(type: FileType.any, withData: true);
+                          if (result != null && result.files.isNotEmpty) {
+                            final file = result.files.first;
+                            final name = file.name;
+
+                            // Build simulated certificate content
+                            final parentName = parent.name;
+                            String extractedStudentName = '';
+                            String extractedSection = '';
+
+                            if (name.contains('10388171') ||
+                                name.toLowerCase().contains('coles') ||
+                                name.toLowerCase().contains('kyle') ||
+                                name.toLowerCase().contains('pring')) {
+                              extractedStudentName = 'Coles, Kyle Pring';
+                              extractedSection = 'GRADE 11 STEM-A';
+                            } else {
+                              String fileName = name;
+                              if (fileName.contains('.')) {
+                                fileName = fileName.substring(0, fileName.lastIndexOf('.'));
+                              }
+                              fileName = fileName.replaceAll('_', ' ');
+
+                              if (fileName.contains(' - ')) {
+                                final parts = fileName.split(' - ');
+                                extractedStudentName = parts[0].trim();
+                                extractedSection = parts.sublist(1).join(' - ').trim();
+                              } else if (fileName.contains('-')) {
+                                final parts = fileName.split('-');
+                                extractedStudentName = parts[0].trim();
+                                extractedSection = parts.sublist(1).join('-').trim();
+                              } else {
+                                extractedStudentName = fileName.trim();
+                                extractedSection = 'GRADE 11 STEM-A';
+                              }
+                            }
+
+                            final isOutdated = name.toLowerCase().contains('outdated') || 
+                                               name.toLowerCase().contains('2024') || 
+                                               name.toLowerCase().contains('2025');
+                            final isInvalid = name.toLowerCase().contains('invalid') || 
+                                              name.toLowerCase().contains('not_enrolled');
+
+                            final status = isInvalid ? 'NOT ENROLLED' : 'ENROLLED';
+                            final ay = isOutdated ? '2024-2025' : '2026-2027';
+
+                            final certMockText = 'STATUS: $status. STUDENT: $extractedStudentName. PARENT: ${parentName.toUpperCase()}. SECTION: $extractedSection. AY: $ay. FILE: $name';
+
+                            final ocrResult = await AIService().scanEnrollmentCertificate(name, certMockText);
+
+                            if (!ocrResult.success) {
+                              throw Exception(ocrResult.errorMessage ?? "Failed to read enrollment document.");
+                            }
+
+                            // Call addChild API
+                            await _db.addChild(
+                              certificateFilename: name,
+                              studentName: ocrResult.studentName!,
+                              sectionName: ocrResult.studentSection!,
+                              gradeLevel: ocrResult.studentGrade!,
+                              academicYear: ocrResult.academicYear!,
+                            );
+ main
 
                           if (!ocrResult.success && !ocrResult.needsVerification) {
                             throw Exception(
